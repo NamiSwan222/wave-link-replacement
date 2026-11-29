@@ -22,6 +22,8 @@ namespace WaveFix;
 public static class WaveFixEngine
 {
     public const string Clsid = "{1F0E0A0C-41EE-4E1A-B2C4-0681D5344BDD}";
+    /// <summary>The same engine as an app-stream effect (one instance per app's sound stream).</summary>
+    public const string ClsidStream = "{6B3E2C51-8F4A-4D1B-9C7E-2A5D0F81C3A7}";
     /// <summary>IID_IAudioProcessingObject.</summary>
     const string IidApo = "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}";
     const string ResourceName = "WaveFix.Engine.dll";
@@ -32,6 +34,8 @@ public static class WaveFixEngine
     const string ModeDefault = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
     /// <summary>,7 = endpoint effect (EFX); ,15 = the composite list of endpoint effects (Windows 10+).</summary>
     const int Efx = 7, CompositeEfx = 15;
+    /// <summary>,5 = stream effect (SFX: one per app stream, before Windows mixes them); ,13 = their composite list.</summary>
+    const int Sfx = 5, CompositeSfx = 13;
     const string BackupKey = @"SOFTWARE\WaveFix\Backup";
 
     public static string InstallDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WaveFix");
@@ -43,6 +47,11 @@ public static class WaveFixEngine
     static string Name(string endpointIdOrGuid) => endpointIdOrGuid[(endpointIdOrGuid.LastIndexOf('.') + 1)..].Trim('{', '}').ToLowerInvariant();
     public static string ConfigPath(string endpointId) => Path.Combine(DataDir, "config", Name(endpointId) + ".json");
     public static string StatusPath(string endpointId) => Path.Combine(DataDir, "status", Name(endpointId) + ".json");
+    /// <summary>App streams on headphones: what each one reports (its sound fingerprint), and its own chain.</summary>
+    public static string StreamStatusDir => Path.Combine(DataDir, "status", "streams");
+    public static string StreamConfigDir => Path.Combine(DataDir, "config", "streams");
+    /// <summary>The endpoint GUID part of a device ID, lower case without braces.</summary>
+    public static string GuidName(string endpointIdOrGuid) => Name(endpointIdOrGuid);
 
     // ---------------- The engine DLL inside WaveFix.exe ----------------
 
@@ -119,17 +128,19 @@ public static class WaveFixEngine
             File.Move(tmp, dll, overwrite: true);
         }
 
-        using (var clsid = Hklm.CreateSubKey($@"SOFTWARE\Classes\CLSID\{Clsid}"))
+        foreach (var (id, name) in new[] { (Clsid, "WaveFix Engine"), (ClsidStream, "WaveFix Engine (app streams)") })
         {
-            clsid.SetValue(null, "WaveFix Engine");
+        using (var clsid = Hklm.CreateSubKey($@"SOFTWARE\Classes\CLSID\{id}"))
+        {
+            clsid.SetValue(null, name);
             using var inproc = clsid.CreateSubKey("InprocServer32");
             inproc.SetValue(null, dll);
             inproc.SetValue("ThreadingModel", "Both");
         }
         // The same values a driver's INF writes for its APOs (see Microsoft's sysvad sample).
-        using (var apo = Hklm.CreateSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{Clsid}"))
+        using (var apo = Hklm.CreateSubKey($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{id}"))
         {
-            apo.SetValue("FriendlyName", "WaveFix Engine");
+            apo.SetValue("FriendlyName", name);
             apo.SetValue("Copyright", "WaveFix");
             apo.SetValue("MajorVersion", 1, RegistryValueKind.DWord);
             apo.SetValue("MinorVersion", 0, RegistryValueKind.DWord);
@@ -141,6 +152,7 @@ public static class WaveFixEngine
             apo.SetValue("MaxInstances", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
             apo.SetValue("NumAPOInterfaces", 1, RegistryValueKind.DWord);
             apo.SetValue("APOInterface0", IidApo);
+        }
         }
         PrepareDataFolders();
         RegisterEventSource();
@@ -176,6 +188,8 @@ public static class WaveFixEngine
         Grant(DataDir, users, FileSystemRights.Modify, inherit);
         Grant(Path.Combine(DataDir, "config"), users, FileSystemRights.Modify, inherit);
         Grant(Path.Combine(DataDir, "status"), localService, FileSystemRights.Modify, inherit);
+        Directory.CreateDirectory(StreamConfigDir);
+        Directory.CreateDirectory(StreamStatusDir);
         Directory.CreateDirectory(PluginDir);
     }
 
@@ -189,22 +203,34 @@ public static class WaveFixEngine
 
     // ---------------- Attaching to a mic ----------------
 
-    static string FxPath(string guid) => $@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{{{guid.Trim('{', '}')}}}\FxProperties";
+    public static string FxPath(string guid, bool render = false) =>
+        $@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{(render ? "Render" : "Capture")}\{{{guid.Trim('{', '}')}}}\FxProperties";
+
+    /// <summary>The effect settings a backup and undo cover: endpoint effects, plus stream effects on headphones.</summary>
+    static string[] FxNames(bool render) => render
+        ? new[] { $"{FxClsid},{Efx}", $"{FxClsid},{CompositeEfx}", $"{FxModes},{Efx}", $"{FxClsid},{Sfx}", $"{FxClsid},{CompositeSfx}", $"{FxModes},{Sfx}" }
+        : new[] { $"{FxClsid},{Efx}", $"{FxClsid},{CompositeEfx}", $"{FxModes},{Efx}" };
+
+    static bool IsModes(string name) => name.StartsWith(FxModes, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The engine is in this mic's endpoint effects (the composite list or the single slot).</summary>
-    public static bool IsAttached(string endpointId)
+    public static bool IsAttached(string endpointId, bool render = false)
     {
         try
         {
-            using var k = Hklm.OpenSubKey(FxPath(Name(endpointId)));
+            using var k = Hklm.OpenSubKey(FxPath(Name(endpointId), render));
             if (k == null) return false;
-            if (k.GetValue($"{FxClsid},{CompositeEfx}") is string[] list) return list.Any(IsUs);
-            return k.GetValue($"{FxClsid},{Efx}") is string one && IsUs(one);
+            bool device = k.GetValue($"{FxClsid},{CompositeEfx}") is string[] list ? list.Any(IsUs) : k.GetValue($"{FxClsid},{Efx}") is string one && IsUs(one);
+            if (!render) return device;
+            bool streams = k.GetValue($"{FxClsid},{CompositeSfx}") is string[] sl ? sl.Any(IsStream) : k.GetValue($"{FxClsid},{Sfx}") is string so && IsStream(so);
+            return device && streams;
         }
         catch { return false; }
     }
 
     static bool IsUs(string clsid) => string.Equals(clsid.Trim(), Clsid, StringComparison.OrdinalIgnoreCase);
+    static bool IsStream(string clsid) => string.Equals(clsid.Trim(), ClsidStream, StringComparison.OrdinalIgnoreCase);
+    static bool IsOurs(string clsid) => IsUs(clsid) || IsStream(clsid);
 
     /// <summary>
     /// A real effect class ID. Equalizer APO's backups use markers like "!VALUE" and "!KEY" for
@@ -218,11 +244,11 @@ public static class WaveFixEngine
     static readonly int[] SingleSlots = { 1, 2, 5, 6, 7 }, CompositeSlots = { 13, 14, 15 };
 
     /// <summary>This mic's effect settings contain something that isn't an effect (see IsRealEffect).</summary>
-    public static bool HasJunk(string endpointId)
+    public static bool HasJunk(string endpointId, bool render = false)
     {
         try
         {
-            using var k = Hklm.OpenSubKey(FxPath(Name(endpointId)));
+            using var k = Hklm.OpenSubKey(FxPath(Name(endpointId), render));
             if (k == null) return false;
             return SingleSlots.Any(i => k.GetValue($"{FxClsid},{i}") is string s && !IsRealEffect(s) && !IsNone(s))
                 || CompositeSlots.Any(i => k.GetValue($"{FxClsid},{i}") is string[] l && l.Any(c => !IsRealEffect(c)));
@@ -252,19 +278,19 @@ public static class WaveFixEngine
     /// mic still has Equalizer APO on it, the original endpoint effect comes from Equalizer APO's
     /// own record, so undo never puts Equalizer APO back.
     /// </summary>
-    public static void BackupMic(string guid, bool fromEqualizerApo = false)
+    public static void BackupMic(string guid, bool fromEqualizerApo = false, bool render = false)
     {
         using var existing = Hklm.OpenSubKey($@"{BackupKey}\{Name(guid)}");
         if (existing != null) return;
-        using var fx = Hklm.OpenSubKey(FxPath(guid));
+        using var fx = Hklm.OpenSubKey(FxPath(guid, render));
         using var key = Hklm.CreateSubKey($@"{BackupKey}\{Name(guid)}");
-        foreach (var name in new[] { $"{FxClsid},{Efx}", $"{FxClsid},{CompositeEfx}", $"{FxModes},{Efx}" })
+        foreach (var name in FxNames(render))
         {
             var v = fx?.GetValue(name);
             if (fromEqualizerApo && name == $"{FxClsid},{Efx}") v = EqualizerApo.OriginalEndpointEffect(guid);
             if (fromEqualizerApo && v is string[] list) v = list.Where(c => !c.Trim().Equals("{EC1CC9CE-FAED-4822-828A-82A81A6F018F}", StringComparison.OrdinalIgnoreCase)).ToArray() is { Length: > 0 } rest ? rest : null;
             // Never save junk (e.g. Equalizer APO's "!KEY" marker) as an "original" effect.
-            if (name != $"{FxModes},{Efx}")
+            if (!IsModes(name))
             {
                 if (v is string one && !IsRealEffect(one)) v = null;
                 if (v is string[] many) v = many.Where(IsRealEffect).ToArray() is { Length: > 0 } real ? real : null;
@@ -280,40 +306,53 @@ public static class WaveFixEngine
     /// were there (Windows runs the composite list in order). Endpoint effects apply to every
     /// stream, including the raw mode Discord uses.
     /// </summary>
-    public static void Attach(RegistryKey fx)
+    public static void Attach(RegistryKey fx, bool render = false)
     {
         RemoveJunk(fx);
-        var composite = fx.GetValue($"{FxClsid},{CompositeEfx}") as string[];
-        var single = fx.GetValue($"{FxClsid},{Efx}") as string;
+        AddLast(fx, Efx, CompositeEfx, Clsid);
+        // Headphones: also one engine per app stream (before Windows mixes them), for per-app plugins.
+        // Windows reads the single stream-effect slot when it's set and then ignores the list, so
+        // whatever was there moves into the list (first, so it still runs) and the slot is cleared.
+        if (render)
+        {
+            AddLast(fx, Sfx, CompositeSfx, ClsidStream);
+            fx.DeleteValue($"{FxClsid},{Sfx}", false);
+        }
+    }
+
+    /// <summary>Puts an effect last in a composite list, keeping what was there (a single-slot effect moves into the list).</summary>
+    static void AddLast(RegistryKey fx, int single, int composite, string clsid)
+    {
         var list = new List<string>();
-        if (composite != null) list.AddRange(composite.Where(c => !string.IsNullOrWhiteSpace(c)));
-        else if (IsRealEffect(single)) list.Add(single!);
-        list.RemoveAll(IsUs);
-        list.Add(Clsid);
-        fx.SetValue($"{FxClsid},{CompositeEfx}", list.ToArray(), RegistryValueKind.MultiString);
-        if (fx.GetValue($"{FxModes},{Efx}") == null)
-            fx.SetValue($"{FxModes},{Efx}", new[] { ModeDefault }, RegistryValueKind.MultiString);
+        if (fx.GetValue($"{FxClsid},{composite}") is string[] c) list.AddRange(c.Where(x => !string.IsNullOrWhiteSpace(x)));
+        else if (fx.GetValue($"{FxClsid},{single}") is string one && IsRealEffect(one)) list.Add(one);
+        list.RemoveAll(x => string.Equals(x.Trim(), clsid, StringComparison.OrdinalIgnoreCase));
+        list.Add(clsid);
+        fx.SetValue($"{FxClsid},{composite}", list.ToArray(), RegistryValueKind.MultiString);
+        if (fx.GetValue($"{FxModes},{single}") == null)
+            fx.SetValue($"{FxModes},{single}", new[] { ModeDefault }, RegistryValueKind.MultiString);
     }
 
     /// <summary>SYSTEM step for Undo: puts back exactly what the backup recorded.</summary>
-    public static void Detach(RegistryKey fx, string guid)
+    public static void Detach(RegistryKey fx, string guid, bool render = false)
     {
         using var backup = Hklm.OpenSubKey($@"{BackupKey}\{Name(guid)}");
         if (backup == null)
         {
-            // No backup: just take the engine out of the list.
-            if (fx.GetValue($"{FxClsid},{CompositeEfx}") is string[] list)
-            {
-                var rest = list.Where(c => !IsUs(c)).ToArray();
-                if (rest.Length > 0) fx.SetValue($"{FxClsid},{CompositeEfx}", rest, RegistryValueKind.MultiString);
-                else fx.DeleteValue($"{FxClsid},{CompositeEfx}", false);
-            }
+            // No backup: just take the engine out of the lists.
+            foreach (var composite in render ? new[] { CompositeEfx, CompositeSfx } : new[] { CompositeEfx })
+                if (fx.GetValue($"{FxClsid},{composite}") is string[] list)
+                {
+                    var rest = list.Where(c => !IsOurs(c)).ToArray();
+                    if (rest.Length > 0) fx.SetValue($"{FxClsid},{composite}", rest, RegistryValueKind.MultiString);
+                    else fx.DeleteValue($"{FxClsid},{composite}", false);
+                }
             return;
         }
-        foreach (var name in new[] { $"{FxClsid},{Efx}", $"{FxClsid},{CompositeEfx}", $"{FxModes},{Efx}" })
+        foreach (var name in FxNames(render))
         {
             var v = backup.GetValue(name);
-            bool effect = name != $"{FxModes},{Efx}";
+            bool effect = !IsModes(name);
             if (v is string s && (!effect || IsRealEffect(s))) fx.SetValue(name, s, RegistryValueKind.String);
             else if (v is string[] m && (!effect || m.Any(IsRealEffect))) fx.SetValue(name, effect ? m.Where(IsRealEffect).ToArray() : m, RegistryValueKind.MultiString);
             else fx.DeleteValue(name, false);
@@ -322,14 +361,26 @@ public static class WaveFixEngine
     }
 
     /// <summary>Every mic (capture endpoint GUID, with braces) that has the engine in its effects.</summary>
-    public static List<string> AttachedMics()
+    public static List<string> AttachedMics() => Attached(render: false);
+
+    /// <summary>Every output device (render endpoint GUID, with braces) with any of the engine in its effects.</summary>
+    public static List<string> AttachedHeadphones() => Attached(render: true);
+
+    static List<string> Attached(bool render)
     {
         var list = new List<string>();
         try
         {
-            using var capture = Hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture");
-            foreach (var id in capture?.GetSubKeyNames() ?? Array.Empty<string>())
-                if (IsAttached(id)) list.Add(id);
+            using var root = Hklm.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{(render ? "Render" : "Capture")}");
+            foreach (var id in root?.GetSubKeyNames() ?? Array.Empty<string>())
+            {
+                if (!render) { if (IsAttached(id)) list.Add(id); continue; }
+                // Headphones: any trace of the engine counts (so removing WaveFix always cleans up).
+                using var k = Hklm.OpenSubKey(FxPath(id, true));
+                if (k == null) continue;
+                if (FxNames(true).Where(n => !IsModes(n)).Any(n => k.GetValue(n) switch { string one => IsOurs(one), string[] many => many.Any(IsOurs), _ => false }))
+                    list.Add(id);
+            }
         }
         catch { }
         return list;
@@ -342,6 +393,8 @@ public static class WaveFixEngine
         {
             $@"SOFTWARE\Classes\CLSID\{Clsid}",
             $@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{Clsid}",
+            $@"SOFTWARE\Classes\CLSID\{ClsidStream}",
+            $@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{ClsidStream}",
             @"SYSTEM\CurrentControlSet\Services\EventLog\Application\WaveFix Engine",
             @"SOFTWARE\WaveFix",
         })
@@ -448,15 +501,35 @@ public static class WaveFixEngine
         return 0;
     }
 
-    public static void WriteConfig(string endpointId, AppSettings s)
+    public static void WriteConfig(string endpointId, AppSettings s) => WriteJson(ConfigPath(endpointId), BuildConfig(s));
+
+    /// <summary>A chain of plugins only (headphones, or one app's streams).</summary>
+    public static string BuildPluginConfig(IEnumerable<PluginEntry> plugins)
     {
-        var path = ConfigPath(endpointId);
-        var json = BuildConfig(s);
+        var stages = new JsonArray();
+        foreach (var p in plugins.Where(p => p.Enabled && File.Exists(p.Path)))
+        {
+            var o = new JsonObject { ["type"] = "vst", ["path"] = p.Path };
+            if (!string.IsNullOrEmpty(p.State?.ChunkData)) o["chunk"] = p.State.ChunkData;
+            else if (p.State?.Params is { Count: > 0 } prm)
+            {
+                var po = new JsonObject();
+                foreach (var (k, v) in prm) if (float.IsFinite(v)) po[k] = v;
+                o["params"] = po;
+            }
+            stages.Add(o);
+        }
+        return new JsonObject { ["stages"] = stages }.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    /// <summary>Writes a config file in one step (the engine never sees a half-written file); unchanged files aren't touched.</summary>
+    public static void WriteJson(string path, string json)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if (File.Exists(path) && File.ReadAllText(path) == json) return;
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, json);
-        File.Move(tmp, path, overwrite: true); // the engine never sees a half-written file
+        File.Move(tmp, path, overwrite: true);
     }
 
     public sealed record Status(bool Running, string[] Warnings, long Time = 0, int Channels = 0, double Rate = 0);

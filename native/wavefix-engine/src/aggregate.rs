@@ -177,8 +177,8 @@ static SE2_VTBL: IAudioSystemEffects2_Vtbl = IAudioSystemEffects2_Vtbl {
 
 /// Creates the engine inside an outer object. Returns the inner (non-delegating) IUnknown with
 /// one reference, which the outer object owns.
-pub fn create_aggregated(outer: *mut c_void) -> windows::core::Result<*mut c_void> {
-    let engine: IUnknown = crate::apo::Apo::new().into();
+pub fn create_aggregated(outer: *mut c_void, stream: bool) -> windows::core::Result<*mut c_void> {
+    let engine: IUnknown = crate::apo::Apo::new(stream).into();
     let a = Box::new(Agg {
         unk: &UNK_VTBL, apo: &APO_VTBL, rt: &RT_VTBL, cfg: &CFG_VTBL, se: &SE_VTBL, se2: &SE2_VTBL,
         refs: AtomicU32::new(1),

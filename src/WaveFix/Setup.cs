@@ -426,12 +426,12 @@ public static class Setup
     }
 
     /// <summary>What the mic's effect settings hold right now (for the setup log when something fails).</summary>
-    static string DescribeMic(string guid)
+    static string DescribeMic(string guid, bool render = false)
     {
         try
         {
             using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-            using var fx = hklm.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{{{guid.Trim('{', '}')}}}\FxProperties");
+            using var fx = hklm.OpenSubKey(WaveFixEngine.FxPath(guid, render));
             if (fx == null) return "no FxProperties key";
             return string.Join("; ", fx.GetValueNames().Where(n => n.StartsWith("{d04e05a6", StringComparison.OrdinalIgnoreCase) || n.StartsWith("{d3993a3f", StringComparison.OrdinalIgnoreCase))
                 .Select(n => $"{n}={(fx.GetValue(n) is string[] a ? "[" + string.Join(", ", a) + "]" : fx.GetValue(n))}"));
@@ -488,12 +488,14 @@ public static class Setup
     /// Copies a plugin into Program Files\WaveFix\Plugins (admin-only, so nothing else can swap it
     /// for other code running inside Windows audio). Returns the installed path, or null if declined.
     /// </summary>
-    public static async Task<string?> InstallPluginElevated(string source, string dest)
+    public static async Task<string?> InstallPluginElevated(string source, string dest, IReadOnlyCollection<string>? registration = null)
     {
         var log = Path.Combine(Path.GetTempPath(), $"wavefix-plugin-{Guid.NewGuid():N}.log");
+        // The helper may run as another (admin) account, so it's told whose registration to copy.
+        var reg = registration is { Count: > 0 } ? $" \"{WindowsIdentity.GetCurrent().User?.Value}\" \"{string.Join("|", registration)}\"" : "";
         try
         {
-            using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--plugin-install \"{source}\" \"{dest}\" \"{log}\"")
+            using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--plugin-install \"{source}\" \"{dest}\" \"{log}\"{reg}")
             { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
             if (p == null) return null;
             await p.WaitForExitAsync();
@@ -504,7 +506,7 @@ public static class Setup
         finally { try { File.Delete(log); } catch { } }
     }
 
-    public static int PluginInstall(string source, string dest, string logPath)
+    public static int PluginInstall(string source, string dest, string logPath, string? userSid = null, string? registration = null)
     {
         try
         {
@@ -515,7 +517,13 @@ public static class Setup
                 throw new InvalidOperationException("plugins can only go in WaveFix's plugin folder");
             if (PluginStore.Validate(source) is { } problem) throw new InvalidOperationException(problem);
             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            File.Copy(source, full, overwrite: true);
+            if (!File.Exists(full) || !File.ReadAllBytes(full).AsSpan().SequenceEqual(File.ReadAllBytes(source)))
+                File.Copy(source, full, overwrite: true);
+            // Its registration (license, settings) for Windows audio's account. A failure here
+            // doesn't undo the copy: the plugin may not need it.
+            if (!string.IsNullOrEmpty(userSid) && !string.IsNullOrEmpty(registration))
+                try { PluginRegistration.CopyToAudioAccount(userSid, registration.Split('|')); }
+                catch (Exception ex) { try { File.WriteAllText(logPath, $"registration not copied: {ex.Message}"); } catch { } }
             return 0;
         }
         catch (Exception ex) { try { File.WriteAllText(logPath, ex.Message); } catch { } return 1; }
@@ -542,6 +550,84 @@ public static class Setup
         catch (System.ServiceProcess.TimeoutException) { Log("LOG Windows Audio was still starting after 90 s"); return false; }
     }
 
+    // ======================= Headphones (--setup-headphones) =======================
+
+    /// <summary>
+    /// Puts WaveFix's engine on an output device (or takes it off), one UAC prompt: the whole
+    /// device's chain, plus one engine per app stream for per-app plugins. Returns null when it
+    /// worked, else what went wrong.
+    /// </summary>
+    public static async Task<string?> HeadphonesAsync(string endpointId, bool undo)
+    {
+        var log = LastLogPath;
+        try { Directory.CreateDirectory(Path.GetDirectoryName(log)!); File.WriteAllText(log, ""); } catch { }
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--setup-headphones {GuidOf(endpointId)} \"{log}\"" + (undo ? " --undo" : ""))
+            { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+            if (p == null) return "it didn't start";
+            await p.WaitForExitAsync();
+            if (p.ExitCode == 0) return null;
+            string text = "";
+            try { using var fs = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); text = new StreamReader(fs).ReadToEnd(); } catch { }
+            var fail = text.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("STEP -1 FAIL "));
+            return fail?["STEP -1 FAIL ".Length..] ?? "something went wrong (see Copy details on the Setup page)";
+        }
+        catch (System.ComponentModel.Win32Exception) { return "Windows permission was declined, so nothing was changed."; }
+    }
+
+    /// <summary>Admin helper: engine installed or updated, put on (or taken off) the output device, audio restarted.</summary>
+    public static int RunHeadphonesElevated(string deviceGuid, string logPath, bool undo)
+    {
+        using var w = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+        _log = w;
+        try
+        {
+            if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidOperationException("The setup helper needs administrator rights.");
+            Directory.CreateDirectory(WorkDir);
+            var guid = deviceGuid.Trim('{', '}');
+            Log($"LOG WaveFix {Updater.Current} headphones {(undo ? "undo" : "setup")}, device {guid}");
+            if (undo)
+            {
+                var result = RunAsSystem($"--system-attach {{{guid}}} \"{logPath}\" --undo --render");
+                if (WaveFixEngine.AttachedHeadphones().Any(g => g.Trim('{', '}').Equals(guid, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException(result.StartsWith("FAIL") ? result[5..] : "Windows didn't accept the change.");
+                WaveFixEngine.ForgetBackup(guid);
+            }
+            else
+            {
+                if (!WaveFixEngine.IsInstalled || WaveFixEngine.NeedsUpdate)
+                {
+                    Log("LOG installing or updating the audio engine");
+                    WaveFixEngine.Install();
+                    if (!WaveFixEngine.IsInstalled) throw new InvalidOperationException("Windows didn't accept the audio engine's registration.");
+                }
+                // Always (re)applied: cheap, and it brings an older attach up to date.
+                {
+                    WaveFixEngine.BackupMic(guid, render: true);
+                    var result = RunAsSystem($"--system-attach {{{guid}}} \"{logPath}\" --render");
+                    if (!WaveFixEngine.IsAttached(guid, render: true))
+                    {
+                        Log($"LOG device settings now: {DescribeMic(guid, render: true)}");
+                        throw new InvalidOperationException(result.StartsWith("FAIL") ? result[5..] : "Windows didn't accept the device setting.");
+                    }
+                }
+            }
+            Log(RestartAudio() ? "LOG audio is back" : "LOG Windows audio is still starting");
+            Log("RESULT OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Log($"LOG {ex}");
+            Log($"STEP -1 FAIL {ex.Message}");
+            Log("RESULT FAIL");
+            return 1;
+        }
+        finally { _log = null; try { Directory.Delete(WorkDir, true); } catch { } }
+    }
+
     // ======================= SYSTEM step (--system-attach) =======================
 
     /// <summary>
@@ -549,7 +635,7 @@ public static class Setup
     /// raw mode Discord uses), or takes it off (undo). When switching from Equalizer APO, takes that
     /// off first. The key belongs to SYSTEM: grant write access, change, restore exactly.
     /// </summary>
-    public static int SystemAttach(string guid, string logPath, bool undo = false, bool migrate = false, string? resultPath = null)
+    public static int SystemAttach(string guid, string logPath, bool undo = false, bool migrate = false, string? resultPath = null, bool render = false)
     {
         StreamWriter? w = null;
         try { w = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true }; } catch { }
@@ -566,17 +652,22 @@ public static class Setup
                     EditMicFx(g, wk => WaveFixEngine.Detach(wk, g));
                     Say($"LOG SYSTEM: engine taken off {g}");
                 }
+                foreach (var g in WaveFixEngine.AttachedHeadphones())
+                {
+                    EditMicFx(g, wk => WaveFixEngine.Detach(wk, g, render: true), render: true);
+                    Say($"LOG SYSTEM: engine taken off output {g}");
+                }
             }
             else
                 EditMicFx(guid, wk =>
                 {
-                    if (undo) WaveFixEngine.Detach(wk, guid);
+                    if (undo) WaveFixEngine.Detach(wk, guid, render);
                     else
                     {
-                        if (migrate) EqualizerApo.RemoveFromMic(wk, guid);
-                        WaveFixEngine.Attach(wk);
+                        if (migrate && !render) EqualizerApo.RemoveFromMic(wk, guid);
+                        WaveFixEngine.Attach(wk, render);
                     }
-                });
+                }, render);
             Say(undo ? "LOG SYSTEM detach done" : "LOG SYSTEM attach done");
             Result("OK");
             return 0;
@@ -594,9 +685,9 @@ public static class Setup
     /// SYSTEM: opens a mic's effect settings (owned by SYSTEM), grants itself write access, runs
     /// <paramref name="edit"/>, and puts the key's permissions back exactly as they were.
     /// </summary>
-    static void EditMicFx(string guid, Action<RegistryKey> edit)
+    static void EditMicFx(string guid, Action<RegistryKey> edit, bool render = false)
     {
-        var path = $@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{{{guid.Trim('{', '}')}}}\FxProperties";
+        var path = WaveFixEngine.FxPath(guid, render);
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         var check = RegistryKeyPermissionCheck.ReadWriteSubTree;
         RegistryKey? key = hklm.OpenSubKey(path, check, RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);
@@ -633,7 +724,8 @@ public static class Setup
 
     /// <summary>Anything of the engine is on this PC (registered, files, or on a mic).</summary>
     public static bool EngineLeftovers =>
-        WaveFixEngine.RegisteredPath != null || Directory.Exists(WaveFixEngine.InstallDir) || WaveFixEngine.AttachedMics().Count > 0;
+        WaveFixEngine.RegisteredPath != null || Directory.Exists(WaveFixEngine.InstallDir) || WaveFixEngine.AttachedMics().Count > 0
+        || WaveFixEngine.AttachedHeadphones().Count > 0;
 
     /// <summary>Starts the admin helper that removes the engine everywhere (one UAC prompt).</summary>
     public static async Task<bool> RemoveEngineAsync()
@@ -662,11 +754,11 @@ public static class Setup
         try
         {
             Log($"LOG WaveFix {Updater.Current} removing the audio engine");
-            if (WaveFixEngine.AttachedMics().Count > 0)
+            if (WaveFixEngine.AttachedMics().Count > 0 || WaveFixEngine.AttachedHeadphones().Count > 0)
             {
                 var result = RunAsSystem($"--system-attach ALL \"{logPath}\" --undo");
-                var left = WaveFixEngine.AttachedMics();
-                if (left.Count > 0) throw new InvalidOperationException($"the engine is still on {left.Count} mic(s): {result}");
+                var left = WaveFixEngine.AttachedMics().Concat(WaveFixEngine.AttachedHeadphones()).ToList();
+                if (left.Count > 0) throw new InvalidOperationException($"the engine is still on {left.Count} device(s): {result}");
             }
             WaveFixEngine.Unregister(m => Log($"LOG {m}"));
             RestartAudio();

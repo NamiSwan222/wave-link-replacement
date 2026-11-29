@@ -103,6 +103,10 @@ public partial class MainWindow : Window
         OrphanList.ItemsSource = _orphans;
         RefreshOrphans();
 
+        // Headphones page
+        PageHeadphones.Init(_settings, () => { _saveSoon.Stop(); _saveSoon.Start(); },
+            (dll, title, get, set, changed) => OpenPluginSettings(dll, title, get, set, changed));
+
         // Shortcuts page
         _hotkeys = new HotkeyManager(this);
         _hotkeys.Pressed += OnHotkey;
@@ -168,6 +172,7 @@ public partial class MainWindow : Window
         PageAi.Visibility = NavAi.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PageMixer.Visibility = NavMixer.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PagePlugins.Visibility = NavPlugins.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        PageHeadphones.Visibility = NavHeadphones.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PageShortcuts.Visibility = NavShortcuts.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         StopRecording();
     }
@@ -696,7 +701,8 @@ public partial class MainWindow : Window
     /// Opens a plugin's settings window in its own WaveFix process and applies every change to the
     /// audio engine while it's open (so you can hear it, e.g. in Discord's mic test).
     /// </summary>
-    void OpenPluginSettings(string dll, string title, Func<PluginState?> get, Action<PluginState?> set)
+    /// <param name="changed">For plugins not on the mic (headphones): runs after each change instead of updating the mic.</param>
+    void OpenPluginSettings(string dll, string title, Func<PluginState?> get, Action<PluginState?> set, Action? changed = null)
     {
         if (_openEditors.TryGetValue(dll, out var running) && !running.HasExited)
         {
@@ -713,7 +719,7 @@ public partial class MainWindow : Window
             var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
             psi.ArgumentList.Add("--edit-plugin"); psi.ArgumentList.Add(dll); psi.ArgumentList.Add(stateFile); psi.ArgumentList.Add(title);
             // Where the plugin sits in the engine's chain, so its window gets the live audio entering it.
-            if (Mic.DeviceId is { } mic && WaveFixEngine.StageOf(_settings, dll) is int stage and > 0)
+            if (changed == null && Mic.DeviceId is { } mic && WaveFixEngine.StageOf(_settings, dll) is int stage and > 0)
             { psi.ArgumentList.Add(mic); psi.ArgumentList.Add(stage.ToString()); }
             proc = Process.Start(psi);
         }
@@ -731,7 +737,8 @@ public partial class MainWindow : Window
                 var s = System.Text.Json.JsonSerializer.Deserialize<PluginState>(System.IO.File.ReadAllText(stateFile));
                 if (s == null || s.IsEmpty) return;
                 set(s);
-                ApplyEffects(); // the engine reloads the chain with the new settings
+                if (changed != null) changed();
+                else ApplyEffects(); // the engine reloads the chain with the new settings
             }
             catch { /* file mid-write: next tick */ }
         }

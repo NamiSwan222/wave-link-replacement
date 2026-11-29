@@ -17,6 +17,8 @@ use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const CLSID: GUID = GUID::from_u128(0x1F0E0A0C_41EE_4E1A_B2C4_0681D5344BDD);
+/// The app-stream engine (a stream effect: one instance per app's sound stream).
+const CLSID_STREAM: GUID = GUID::from_u128(0x6B3E2C51_8F4A_4D1B_9C7E_2A5D0F81C3A7);
 const RATE: u32 = 48_000;
 // MSVC multi-character constants 'ACDS' / 'ACPS' from audioenginebaseapo.h.
 const APO_CONNECTION_DESCRIPTOR_SIGNATURE: u32 = u32::from_be_bytes(*b"ACDS");
@@ -88,7 +90,9 @@ unsafe extern "system" fn outer_addref(this: *mut c_void) -> u32 { unsafe { (*(t
 unsafe extern "system" fn outer_release(this: *mut c_void) -> u32 { unsafe { (*(this as *const Outer)).refs.fetch_sub(1, Ordering::SeqCst) - 1 } }
 static OUTER_VTBL: IUnknown_Vtbl = IUnknown_Vtbl { QueryInterface: outer_qi, AddRef: outer_addref, Release: outer_release };
 
-fn factory() -> IClassFactory {
+fn factory() -> IClassFactory { factory_for(&CLSID) }
+
+fn factory_for(clsid: &GUID) -> IClassFactory {
     let dll = dll_path();
     assert!(dll.is_file(), "build the DLL first: {}", dll.display());
     unsafe {
@@ -96,14 +100,16 @@ fn factory() -> IClassFactory {
         let get = GetProcAddress(module, PCSTR(c"DllGetClassObject".as_ptr() as _)).expect("DllGetClassObject export");
         let get: extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(get);
         let mut factory: *mut c_void = std::ptr::null_mut();
-        get(&CLSID, &IClassFactory::IID, &mut factory).ok().expect("class factory");
+        get(clsid, &IClassFactory::IID, &mut factory).ok().expect("class factory");
         IClassFactory::from_raw(factory)
     }
 }
 
 /// Creates the engine exactly like Windows' audio service: aggregated in an outer object.
-fn create() -> IAudioProcessingObject {
-    let f = factory();
+fn create() -> IAudioProcessingObject { create_for(&CLSID) }
+
+fn create_for(clsid: &GUID) -> IAudioProcessingObject {
+    let f = factory_for(clsid);
     unsafe {
         let outer = Box::leak(Box::new(Outer { vtbl: &OUTER_VTBL, refs: AtomicU32::new(1), inner: std::ptr::null_mut() }));
         let outer_ptr = outer as *mut Outer as *mut c_void;
@@ -124,13 +130,15 @@ fn create() -> IAudioProcessingObject {
     }
 }
 
-fn start(channels: u16) -> Engine {
-    let apo = create();
+fn start(channels: u16) -> Engine { start_for(channels, &CLSID) }
+
+fn start_for(channels: u16, clsid: &GUID) -> Engine {
+    let apo = create_for(clsid);
     unsafe {
         // Windows passes APOInitSystemEffects2; with no device collection the engine uses default.json.
         let mut init: APOInitSystemEffects2 = std::mem::zeroed();
         init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
-        init.APOInit.clsid = CLSID;
+        init.APOInit.clsid = *clsid;
         apo.Initialize(std::slice::from_raw_parts(&init as *const _ as *const u8, init.APOInit.cbSize as usize)).expect("Initialize");
         std::mem::forget(init);
 
@@ -359,6 +367,42 @@ fn engine_behaves_like_a_windows_audio_effect() {
     assert_eq!(x, y);
 
     drop(e);
+
+    // An app stream: reports a loudness fingerprint under its own ID, waits for its own config,
+    // and tidies its status file away when the stream ends.
+    let apo = create_for(&CLSID_STREAM);
+    assert_eq!(unsafe { &*apo.GetRegistrationProperties().unwrap() }.clsid, CLSID_STREAM);
+    drop(apo);
+    let s = start_for(2, &CLSID_STREAM);
+    let streams = data_dir().join("status").join("streams");
+    // Loud for 0.5 s, quiet for 0.5 s: the fingerprint must show the step.
+    let mut x = tone(2, 0.5, [0.5, 0.5], [440.0, 440.0]);
+    x.extend(tone(2, 0.5, [0.005, 0.005], [440.0, 440.0]));
+    let mut y = x.clone();
+    s.run(&mut y, false);
+    assert_eq!(x, y, "an app stream with no config passes through untouched");
+    std::thread::sleep(Duration::from_millis(900));
+    let file = std::fs::read_dir(&streams).expect("stream status folder").filter_map(|e| e.ok()).map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json")).expect("stream status file");
+    let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let id = st["id"].as_str().expect("stream id").to_string();
+    assert_eq!(file.file_stem().unwrap().to_string_lossy(), id);
+    let env: Vec<f64> = st["env"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert_eq!(env.len(), 50, "1 s of audio = 50 slots of 20 ms");
+    let loud = 20.0 * (0.5f64 / 2f64.sqrt()).log10();
+    assert!((env[10] - loud).abs() < 0.5, "loud part {} vs {loud}", env[10]);
+    assert!((env[40] - (loud - 40.0)).abs() < 0.5, "quiet part {} vs {}", env[40], loud - 40.0);
+    // Its own config (the app writes it once it knows whose stream this is).
+    std::fs::create_dir_all(data_dir().join("config").join("streams")).unwrap();
+    std::fs::write(data_dir().join("config").join("streams").join(format!("{id}.json")), r#"{"stages":[{"type":"gain","db":6.0206}]}"#).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let x = tone(2, 0.2, [0.2, 0.2], [440.0, 440.0]);
+    let mut y = x.clone();
+    s.run(&mut y, false);
+    assert!((rms(y.iter().copied()) / rms(x.iter().copied()) - 2.0).abs() < 0.01, "the stream's own config applies");
+    drop(s);
+    assert!(!file.exists(), "a finished stream removes its status file");
+
     let _ = std::fs::remove_file(&outside);
     let _ = std::fs::remove_dir_all(&plugins);
     let _ = std::fs::remove_dir_all(data_dir());

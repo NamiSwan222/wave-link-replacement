@@ -59,6 +59,8 @@ public sealed class AppSettings
     /// <summary>Play the mic (with every effect) to your speakers or headphones.</summary>
     public bool HearMyself { get; set; }
     public double HearMyselfVolume { get; set; } = 80;
+    /// <summary>Plugins on what you hear (the whole device, and per app).</summary>
+    public HeadphoneSettings Headphones { get; set; } = new();
 
     static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WaveFix");
     static string FilePath => Path.Combine(Folder, "settings.json");

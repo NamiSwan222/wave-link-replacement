@@ -162,7 +162,9 @@ public static class PluginStore
         var dest = System.IO.Path.Combine(Folder, System.IO.Path.GetFileName(file));
         for (int i = 2; File.Exists(dest) && !SameFile(dest, file); i++)
             dest = System.IO.Path.Combine(Folder, $"{name} ({i}).dll");
-        if (!File.Exists(dest) && await Setup.InstallPluginElevated(file, dest) == null) return null;
+        // Already copied and its registration (if any) needs nothing new: no Windows prompt.
+        var keys = PluginRegistration.VendorKeys(file);
+        if ((!File.Exists(dest) || keys.Count > 0) && await Setup.InstallPluginElevated(file, dest, keys) == null) return null;
         return new PluginEntry { Name = name, Path = dest, Enabled = true };
     }
 
@@ -170,5 +172,90 @@ public static class PluginStore
     {
         var fa = new FileInfo(a); var fb = new FileInfo(b);
         return fa.Length == fb.Length && File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
+    }
+}
+
+/// <summary>
+/// Plugins run inside Windows audio (audiodg.exe), under its own account (LOCAL SERVICE), so they
+/// can't see what they saved in your part of the registry, often their license: ShaperBox 3, for
+/// one, then outputs silence. This copies the plugin maker's key (HKCU\Software\&lt;maker&gt;) to
+/// that account, the same data on the same PC.
+/// </summary>
+public static class PluginRegistration
+{
+    /// <summary>The account Windows audio runs plugins under.</summary>
+    public const string AudioAccountSid = "S-1-5-19";
+
+    static readonly HashSet<string> Never = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Microsoft", "Classes", "Clients", "Policies", "Wow6432Node", "RegisteredApplications", "AppDataLow", "WaveFix",
+    };
+
+    static string Norm(string s) => new(s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+
+    /// <summary>HKCU\Software keys named after the plugin's maker or product (from the file's own details).</summary>
+    public static List<string> VendorKeys(string dll)
+    {
+        var names = new HashSet<string>();
+        try
+        {
+            var v = System.Diagnostics.FileVersionInfo.GetVersionInfo(dll);
+            foreach (var raw in new[] { v.CompanyName, v.ProductName })
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                names.Add(Norm(raw));
+                var first = raw.Split(',')[0];                           // "iZotope, Inc." -> iZotope
+                names.Add(Norm(first));
+                foreach (var suffix in new[] { " Inc.", " Inc", " Ltd.", " Ltd", " LLC", " GmbH", " AB", " Oy", " Limited" })
+                    if (first.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) names.Add(Norm(first[..^suffix.Length]));
+            }
+        }
+        catch { }
+        names.RemoveWhere(n => n.Length < 3);
+        if (names.Count == 0) return new();
+        try
+        {
+            using var sw = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software");
+            return (sw?.GetSubKeyNames() ?? Array.Empty<string>())
+                .Where(k => !Never.Contains(k) && names.Contains(Norm(k))).ToList();
+        }
+        catch { return new(); }
+    }
+
+    /// <summary>
+    /// Admin helper: copies HKEY_USERS\&lt;user&gt;\Software\&lt;key&gt; to the audio account, replacing what
+    /// it had there. Returns what was copied, for the log.
+    /// </summary>
+    public static List<string> CopyToAudioAccount(string userSid, IEnumerable<string> keys)
+    {
+        var done = new List<string>();
+        if (!System.Text.RegularExpressions.Regex.IsMatch(userSid, @"^S-1-5-21(-\d+)+$")) throw new InvalidOperationException("not a user account");
+        using var target = Microsoft.Win32.Registry.Users.OpenSubKey($@"{AudioAccountSid}\Software", writable: true)
+            ?? throw new InvalidOperationException("Windows audio's account has no registry loaded");
+        foreach (var key in keys)
+        {
+            if (key.Length == 0 || key.Contains('\\') || Never.Contains(key)) continue;
+            using var src = Microsoft.Win32.Registry.Users.OpenSubKey($@"{userSid}\Software\{key}");
+            if (src == null) continue;
+            target.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
+            using var dst = target.CreateSubKey(key);
+            Copy(src, dst, 0);
+            done.Add(key);
+        }
+        return done;
+    }
+
+    static void Copy(Microsoft.Win32.RegistryKey src, Microsoft.Win32.RegistryKey dst, int depth)
+    {
+        if (depth > 8) return;
+        foreach (var name in src.GetValueNames())
+            dst.SetValue(name, src.GetValue(name, null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames)!, src.GetValueKind(name));
+        foreach (var sub in src.GetSubKeyNames())
+        {
+            using var s = src.OpenSubKey(sub);
+            if (s == null) continue;
+            using var d = dst.CreateSubKey(sub);
+            Copy(s, d, depth + 1);
+        }
     }
 }

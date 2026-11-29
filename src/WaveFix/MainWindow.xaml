@@ -1,4 +1,5 @@
 ﻿<Window x:Class="WaveFix.MainWindow"
+        xmlns:local="clr-namespace:WaveFix"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="WaveFix" Width="1140" Height="720" MinWidth="960" MinHeight="600"
@@ -80,6 +81,7 @@
                     <RadioButton x:Name="NavSoundboard" Style="{StaticResource NavItem}" GroupName="nav" Content="Soundboard" Tag="&#xE7F6;" Checked="Nav_Checked"/>
                     <TextBlock Text="Apps &amp; extras" Style="{StaticResource NavGroup}" Margin="14,14,0,6"/>
                     <RadioButton x:Name="NavMixer" Style="{StaticResource NavItem}" GroupName="nav" Content="App mixer" Tag="&#xE767;" Checked="Nav_Checked"/>
+                    <RadioButton x:Name="NavHeadphones" Style="{StaticResource NavItem}" GroupName="nav" Content="Headphones" Tag="&#xE95B;" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavPlugins" Style="{StaticResource NavItem}" GroupName="nav" Content="Plugins" Tag="&#xEA86;" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavShortcuts" Style="{StaticResource NavItem}" GroupName="nav" Content="Shortcuts" Tag="&#xE765;" Checked="Nav_Checked"/>
                 </StackPanel>
@@ -1256,6 +1258,9 @@
                     </Border>
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- ===== Headphones ===== -->
+            <local:HeadphonesPage x:Name="PageHeadphones" Visibility="Collapsed"/>
 
             <!-- ===== Shortcuts ===== -->
             <ScrollViewer x:Name="PageShortcuts" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="32,26,32,26">

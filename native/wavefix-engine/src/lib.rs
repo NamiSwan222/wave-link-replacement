@@ -1,10 +1,13 @@
 //! WaveFix Engine: WaveFix's own Windows audio effect (APO), replacing Equalizer APO on new installs.
 //!
-//! Windows' audio service (audiodg.exe) loads this DLL for the mic and runs the chain the app
-//! describes in C:\ProgramData\WaveFix\Engine\config\<mic>.json: filters, gain, WaveFix's own
+//! Windows' audio service (audiodg.exe) loads this DLL for the mic (or headphones) and runs the
+//! chain the app describes in C:\ProgramData\WaveFix\Engine\config\<device>.json: filters, gain, WaveFix's own
 //! effects (voice polish, voice changer, soundboard, peak protection) and VST2 plugins from
 //! Program Files\WaveFix. Running inside the audio engine, not in an app, is what keeps the mic
 //! out of Discord's stream audio.
+//!
+//! The same engine has a second class ID for app streams (a stream effect on headphones): one
+//! instance per app's sound stream, before Windows mixes them, running that app's own plugins.
 //!
 //! Written from Microsoft's documented APO interfaces. Equalizer APO (GPL) was a reference for how
 //! the pieces fit, not a source of code.
@@ -26,7 +29,7 @@ use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
 use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, GUID, HRESULT, PCWSTR};
 
-pub use apo::CLSID_WAVEFIX_ENGINE;
+pub use apo::{CLSID_WAVEFIX_ENGINE, CLSID_WAVEFIX_STREAM};
 
 pub const FRIENDLY_NAME: &str = "WaveFix Engine";
 pub const COPYRIGHT: &str = "WaveFix";
@@ -42,9 +45,9 @@ fn wide<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 
-pub fn registration_properties() -> APO_REG_PROPERTIES {
+pub fn registration_properties(stream: bool) -> APO_REG_PROPERTIES {
     APO_REG_PROPERTIES {
-        clsid: CLSID_WAVEFIX_ENGINE,
+        clsid: if stream { CLSID_WAVEFIX_STREAM } else { CLSID_WAVEFIX_ENGINE },
         Flags: APO_FLAG(APO_FLAGS),
         szFriendlyName: wide(FRIENDLY_NAME),
         szCopyrightInfo: wide(COPYRIGHT),
@@ -91,8 +94,9 @@ pub fn endpoint_guid(devices: &IMMDeviceCollection) -> Option<String> {
     }
 }
 
+/// stream: makes app-stream engines (CLSID_WAVEFIX_STREAM) instead of device ones.
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory { stream: bool }
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(&self, outer: Ref<IUnknown>, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
@@ -102,11 +106,11 @@ impl IClassFactory_Impl for Factory_Impl {
             // Windows' audio service always creates effects this way: inside an outer object of
             // its own, asking for our inner IUnknown (COM's rule for aggregation).
             if unsafe { *riid } != IUnknown::IID { return Err(CLASS_E_NOAGGREGATION.into()); }
-            let inner = aggregate::create_aggregated(outer.as_raw()).inspect_err(|e| diag::error(&format!("Couldn't create the engine: {e}")))?;
+            let inner = aggregate::create_aggregated(outer.as_raw(), self.stream).inspect_err(|e| diag::error(&format!("Couldn't create the engine: {e}")))?;
             unsafe { *ppv = inner; }
             return Ok(());
         }
-        let unknown: IUnknown = apo::Apo::new().into();
+        let unknown: IUnknown = apo::Apo::new(self.stream).into();
         unsafe { unknown.query(riid, ppv).ok() }
     }
 
@@ -118,14 +122,18 @@ impl IClassFactory_Impl for Factory_Impl {
 pub extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     if rclsid.is_null() || riid.is_null() || ppv.is_null() { return E_POINTER; }
     unsafe { *ppv = std::ptr::null_mut(); }
-    if unsafe { *rclsid } != CLSID_WAVEFIX_ENGINE { return CLASS_E_CLASSNOTAVAILABLE; }
+    let stream = match unsafe { *rclsid } {
+        c if c == CLSID_WAVEFIX_ENGINE => false,
+        c if c == CLSID_WAVEFIX_STREAM => true,
+        _ => return CLASS_E_CLASSNOTAVAILABLE,
+    };
     static ANNOUNCED: std::sync::Once = std::sync::Once::new();
     ANNOUNCED.call_once(|| diag::info(&format!(
         "WaveFix Engine {} loaded from {} into {}",
         env!("CARGO_PKG_VERSION"),
         module_path().map(|p| p.display().to_string()).unwrap_or_default(),
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default())));
-    let factory: IUnknown = Factory.into();
+    let factory: IUnknown = Factory { stream }.into();
     unsafe { factory.query(riid, ppv) }
 }
 

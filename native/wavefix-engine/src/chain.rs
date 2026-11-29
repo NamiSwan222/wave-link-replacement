@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::vst::{PluginState, VstInstance};
 use wavefix_fx::dsp::Dsp;
@@ -97,8 +98,9 @@ enum Processor {
     Gain(f32),
     /// One built-in effects instance per channel (it's mono), with its parameter values.
     Fx(Vec<Dsp>, Box<[f32; COUNT]>),
-    /// Plugin instances covering all channels (a mono plugin gets one instance per channel).
-    Vst(Vec<VstInstance>),
+    /// Plugin instances covering all channels (a mono plugin gets one instance per channel), and
+    /// how many frames in a row it has turned sound into total silence.
+    Vst(Vec<VstInstance>, usize),
     /// Test tone: phase, phase step per sample, amplitude.
     Tone(f32, f32, f32),
     /// DeepFilterNet noise removal (mono; the result goes to every channel).
@@ -118,6 +120,11 @@ pub struct Chain {
     max_frames: usize,
     /// Problems found while building (shown in the app through the status file).
     pub warnings: Vec<String>,
+    /// The stage number of a plugin that turned sound into total silence for a few seconds (0 =
+    /// none), set by the audio thread and read by the config watcher.
+    silent_stage: AtomicU32,
+    /// Stage number -> plugin name, for that warning.
+    silence_names: Vec<(u32, String)>,
 }
 
 impl Chain {
@@ -127,6 +134,7 @@ impl Chain {
         let mut warnings = Vec::new();
         let mut procs = Vec::new();
         let mut stage_of = Vec::new();
+        let mut silence_names = Vec::new();
         crate::vst::set_host_format(sr, max_frames);
         for (index, stage) in cfg.stages.iter().enumerate() {
             let before = procs.len();
@@ -161,17 +169,31 @@ impl Chain {
                 Stage::Vst { path, chunk, params } => {
                     let state = PluginState { chunk: chunk.clone(), params: params.clone() };
                     match crate::vst::load_for_channels(Path::new(path), plugin_root, channels, sr, max_frames, &state) {
-                        Ok(v) => procs.push(Processor::Vst(v)),
+                        Ok(v) => {
+                            let name = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                            // RNNoise silences on purpose between words: not checked.
+                            if !path.to_lowercase().contains("rnnoise") { silence_names.push((index as u32 + 1, name)); }
+                            procs.push(Processor::Vst(v, 0));
+                        }
                         Err(e) => warnings.push(format!("plugin {path} skipped: {e}")),
                     }
                 }
             }
             if procs.len() > before { stage_of.push(index as u32 + 1); }
         }
-        Chain { channels, procs, stage_of, rate: sr, planes: vec![vec![0.0; max_frames]; channels], max_frames, warnings }
+        Chain { channels, procs, stage_of, rate: sr, planes: vec![vec![0.0; max_frames]; channels], max_frames, warnings,
+            silent_stage: AtomicU32::new(0), silence_names }
     }
 
     pub fn channels(&self) -> usize { self.channels }
+
+    /// A warning if a plugin is turning the mic's sound into total silence (often a plugin that
+    /// can't find its license under Windows audio's own account).
+    pub fn silence_warning(&self) -> Option<String> {
+        let stage = self.silent_stage.load(Ordering::Relaxed);
+        let name = &self.silence_names.iter().find(|(s, _)| *s == stage)?.1;
+        Some(format!("{name} is turning your sound into silence. If it needs a license, add it again in WaveFix (Plugins) so its registration is copied for Windows audio; otherwise check its settings."))
+    }
 
     /// Processes interleaved audio in place.
     pub fn process(&mut self, interleaved: &mut [f32]) {
@@ -226,12 +248,22 @@ impl Chain {
                     }
                 }
                 Processor::Denoise(d) => d.process(&mut self.planes, n),
-                Processor::Vst(instances) => {
+                Processor::Vst(instances, silent_frames) => {
+                    let loud = |planes: &[Vec<f32>]| planes.iter().map(|p| p[..n].iter().fold(0f32, |m, s| m.max(s.abs()))).fold(0f32, f32::max);
+                    let before = loud(&self.planes);
                     let mut first = 0;
                     for inst in instances.iter_mut() {
                         let take = inst.channels().min(self.planes.len() - first);
                         inst.process(&mut self.planes[first..first + take], n);
                         first += take;
+                    }
+                    // Sound in (above -40 dBFS), exact digital silence out, 3 s in all without a
+                    // single sound coming out: say so.
+                    let after = loud(&self.planes);
+                    if after > 0.0 { *silent_frames = 0; }
+                    else if before > 0.01 {
+                        *silent_frames += n;
+                        if *silent_frames > 3 * self.rate as usize { self.silent_stage.store(self.stage_of[i], Ordering::Relaxed); }
                     }
                 }
             }

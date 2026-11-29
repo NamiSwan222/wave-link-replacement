@@ -119,6 +119,21 @@ device still uses it). Your settings carry over.
   VST2 in a separate process, reads its state (`effGetChunk`, or parameters) and sends it to the
   engine (a base64 chunk, or parameter name → value). Reset
   returns a plugin to its defaults
+- **Licensed plugins:** the engine runs plugins under Windows audio's own account (LOCAL SERVICE),
+  which can't see what a plugin saved in your part of the registry (often its license; ShaperBox 3
+  outputs silence without it). Adding a plugin copies its maker's `HKCU\Software\<maker>` key
+  (matched from the DLL's company and product names) to that account, in the same admin prompt.
+  A plugin that turns sound into digital silence for 3 s is named in the engine's status
+- **Headphones:** the same engine on an output device: plugins on everything you hear (endpoint
+  effect), and per-app plugins. For those the engine is also registered as a stream effect (SFX,
+  a second class ID), so Windows runs one instance per app stream before mixing. Windows doesn't
+  tell an APO which app a stream is from, so each stream reports its loudness every 20 ms
+  (`ProgramData\WaveFix\Engine\status\streams`); the app listens to each app that has plugins
+  through process loopback, correlates the two (Pearson on dB, best offset within ±0.4 s), and
+  writes the matched stream's chain to `config\streams\<id>.json`. Until it's matched (about a
+  second) a stream plays as it is. When the device's single stream-effect slot is set, Windows
+  ignores the composite list, so setup moves that effect into the list (first) and clears the slot;
+  Undo restores it exactly
 - **Shortcuts:** system-wide hotkeys (work in games): mute toggle, push to talk, noise removal
   on/off, mic boost up/down, next voice tone, voice changer on/off, next voice, stop all sounds,
   a key per soundboard sound, open WaveFix, with
@@ -180,6 +195,9 @@ that open the mic in raw mode, and Discord's Standard audio subsystem does. The 
 
 - Per-app output switching uses the same undocumented Windows API as EarTrumpet. Some apps
   only switch after they restart their audio.
+
+- Per-app plugins can't tell apart sounds whose loudness doesn't move (a steady tone, silence),
+  and apps using exclusive mode bypass every effect.
 
 ## Tools
 
