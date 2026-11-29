@@ -73,7 +73,12 @@ public sealed class StreamMatcher : IDisposable
             {
                 try
                 {
-                    var j = JsonNode.Parse(File.ReadAllText(f));
+                    // Shared for delete too: the engine replaces this file by renaming over it, and
+                    // an ordinary read would make that fail (Access denied) while it's open.
+                    string text;
+                    using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var rd = new StreamReader(fs)) text = rd.ReadToEnd();
+                    var j = JsonNode.Parse(text);
                     var id = j?["id"]?.GetValue<string>();
                     long time = j?["time_ms"]?.GetValue<long>() ?? 0;
                     var ep = j?["endpoint"]?.GetValue<string>() ?? "";

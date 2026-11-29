@@ -539,7 +539,11 @@ public static class WaveFixEngine
     {
         try
         {
-            var json = JsonNode.Parse(File.ReadAllText(StatusPath(endpointId)));
+            // Shared for delete too, so the engine can replace the file (rename over it) mid-read.
+            string text;
+            using (var fs = new FileStream(StatusPath(endpointId), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var rd = new StreamReader(fs)) text = rd.ReadToEnd();
+            var json = JsonNode.Parse(text);
             var time = json?["time"]?.GetValue<long>() ?? 0;
             bool fresh = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - time < 15;
             var warnings = json?["warnings"]?.AsArray().Select(w => w?.GetValue<string>() ?? "").Where(w => w.Length > 0).ToArray() ?? Array.Empty<string>();

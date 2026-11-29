@@ -784,7 +784,7 @@ public partial class MainWindow : Window
             { ShowPluginError($"{entry.Name} is already in your list."); return false; }
             _plugins.Add(entry);
             ChangeLog.Write($"Plugin added: {entry.Name} ({entry.Path})");
-            ShowPluginError(null);
+            ShowPluginError(entry.Notice);
             ApplyEffects();
             RefreshOrphans();
             return true;

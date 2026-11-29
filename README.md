@@ -121,9 +121,13 @@ device still uses it). Your settings carry over.
   returns a plugin to its defaults
 - **Licensed plugins:** the engine runs plugins under Windows audio's own account (LOCAL SERVICE),
   which can't see what a plugin saved in your part of the registry (often its license; ShaperBox 3
-  outputs silence without it). Adding a plugin copies its maker's `HKCU\Software\<maker>` key
-  (matched from the DLL's company and product names) to that account, in the same admin prompt.
-  A plugin that turns sound into digital silence for 3 s is named in the engine's status
+  outputs silence without it). Adding a plugin copies its maker's `HKCU\Software\<maker>` key and
+  its folders in AppData (Roaming, Local) and Documents (matched from the DLL's company and product
+  names; folders over 64 MB are skipped) to that account, in the same admin prompt. The helper then
+  runs the engine's own check (`rundll32 <engine>,CheckPlugin`) as LOCAL SERVICE: a plugin that
+  crashes there would take Windows audio down, so it isn't added; one that outputs silence is added
+  switched off. A plugin that turns sound into digital silence for 3 s is named in the engine's
+  status. `native/wavefix-engine/examples/plugin_check.rs` runs the same check from the command line
 - **Headphones:** the same engine on an output device: plugins on everything you hear (endpoint
   effect), and per-app plugins. For those the engine is also registered as a stream effect (SFX,
   a second class ID), so Windows runs one instance per app stream before mixing. Windows doesn't

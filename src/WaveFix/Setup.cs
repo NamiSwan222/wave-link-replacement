@@ -488,11 +488,20 @@ public static class Setup
     /// Copies a plugin into Program Files\WaveFix\Plugins (admin-only, so nothing else can swap it
     /// for other code running inside Windows audio). Returns the installed path, or null if declined.
     /// </summary>
-    public static async Task<string?> InstallPluginElevated(string source, string dest, IReadOnlyCollection<string>? registration = null)
+    /// <summary>What the plugin check (run as Windows audio's account) found: ok, silent, crash, timeout, refused or skipped.</summary>
+    public sealed record PluginCheck(string Result, string? Detail);
+
+    public static async Task<string?> InstallPluginElevated(string source, string dest, PluginRegistration.Job? registration = null, Action<PluginCheck>? checkedAs = null)
     {
         var log = Path.Combine(Path.GetTempPath(), $"wavefix-plugin-{Guid.NewGuid():N}.log");
-        // The helper may run as another (admin) account, so it's told whose registration to copy.
-        var reg = registration is { Count: > 0 } ? $" \"{WindowsIdentity.GetCurrent().User?.Value}\" \"{string.Join("|", registration)}\"" : "";
+        // The helper may run as another (admin) account, so it's told whose data to copy (a job file).
+        string? jobFile = null, reg = "";
+        if (registration is { IsEmpty: false })
+        {
+            jobFile = Path.Combine(Path.GetTempPath(), $"wavefix-plugin-{Guid.NewGuid():N}.json");
+            File.WriteAllText(jobFile, System.Text.Json.JsonSerializer.Serialize(registration));
+            reg = $" \"{jobFile}\"";
+        }
         try
         {
             using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--plugin-install \"{source}\" \"{dest}\" \"{log}\"{reg}")
@@ -500,13 +509,24 @@ public static class Setup
             if (p == null) return null;
             await p.WaitForExitAsync();
             if (p.ExitCode != 0) throw new InvalidOperationException(File.Exists(log) ? File.ReadAllText(log).Trim() : "the copy failed");
+            try
+            {
+                if (File.Exists(log + ".check") && System.Text.Json.JsonSerializer.Deserialize<PluginCheck>(File.ReadAllText(log + ".check")) is { } c)
+                    checkedAs?.Invoke(c);
+            }
+            catch { }
             return dest;
         }
         catch (System.ComponentModel.Win32Exception) { return null; } // UAC "No"
-        finally { try { File.Delete(log); } catch { } }
+        finally
+        {
+            try { File.Delete(log); } catch { }
+            try { File.Delete(log + ".check"); } catch { }
+            if (jobFile != null) try { File.Delete(jobFile); } catch { }
+        }
     }
 
-    public static int PluginInstall(string source, string dest, string logPath, string? userSid = null, string? registration = null)
+    public static int PluginInstall(string source, string dest, string logPath, string? jobFile = null)
     {
         try
         {
@@ -521,12 +541,81 @@ public static class Setup
                 File.Copy(source, full, overwrite: true);
             // Its registration (license, settings) for Windows audio's account. A failure here
             // doesn't undo the copy: the plugin may not need it.
-            if (!string.IsNullOrEmpty(userSid) && !string.IsNullOrEmpty(registration))
-                try { PluginRegistration.CopyToAudioAccount(userSid, registration.Split('|')); }
+            if (!string.IsNullOrEmpty(jobFile) && File.Exists(jobFile))
+                try
+                {
+                    var job = System.Text.Json.JsonSerializer.Deserialize<PluginRegistration.Job>(File.ReadAllText(jobFile));
+                    if (job != null) PluginRegistration.CopyToAudioAccount(job);
+                }
                 catch (Exception ex) { try { File.WriteAllText(logPath, $"registration not copied: {ex.Message}"); } catch { } }
+            // Try it the way Windows audio will run it, so a plugin that crashes there (which would
+            // stop all sound) or goes silent is caught now.
+            try { File.WriteAllText(logPath + ".check", System.Text.Json.JsonSerializer.Serialize(CheckAsAudioAccount(full))); } catch { }
             return 0;
         }
         catch (Exception ex) { try { File.WriteAllText(logPath, ex.Message); } catch { } return 1; }
+    }
+
+    /// <summary>
+    /// Admin helper: runs the engine's plugin check (rundll32 &lt;engine&gt;,CheckPlugin) as LOCAL
+    /// SERVICE through a temporary scheduled task, and waits up to 45 s for its result.
+    /// </summary>
+    static PluginCheck CheckAsAudioAccount(string plugin)
+    {
+        if (WaveFixEngine.RegisteredPath is not { } engine || !File.Exists(engine)) return new PluginCheck("skipped", "the audio engine isn't installed yet");
+        // An older engine has no check in it (every plugin would look like it crashed).
+        if (WaveFixEngine.NeedsUpdate) return new PluginCheck("skipped", "the audio engine needs updating first");
+        // The status folder is the one place both this helper and Windows audio's account can write.
+        var result = Path.Combine(WaveFixEngine.DataDir, "status", $"check-{Guid.NewGuid():N}.json");
+        var type = Type.GetTypeFromProgID("Schedule.Service") ?? throw new InvalidOperationException("Task Scheduler isn't available.");
+        dynamic svc = Activator.CreateInstance(type)!;
+        svc.Connect();
+        dynamic folder = svc.GetFolder("\\");
+        dynamic def = svc.NewTask(0);
+        def.Settings.Enabled = true;
+        def.Settings.Hidden = true;
+        def.Settings.ExecutionTimeLimit = "PT1M";
+        dynamic action = def.Actions.Create(0);
+        action.Path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "rundll32.exe");
+        action.Arguments = $"\"{engine}\",CheckPlugin \"{plugin}\" \"{result}\"";
+        const string name = "WaveFix Plugin Check";
+        // 6 = create or update, 5 = run as a service account (LOCAL SERVICE)
+        dynamic task = folder.RegisterTaskDefinition(name, def, 6, "NT AUTHORITY\\LOCALSERVICE", null, 5);
+        try
+        {
+            task.Run(null);
+            var started = DateTime.Now;
+            while (DateTime.Now - started < TimeSpan.FromSeconds(45))
+            {
+                Thread.Sleep(250);
+                if (File.Exists(result))
+                {
+                    try
+                    {
+                        var j = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(result));
+                        var r = j?["result"]?.GetValue<string>() ?? "crash";
+                        string? detail = j?["detail"]?.GetValue<string>() ?? (j?["out_db"] is { } o ? $"{o.GetValue<double>():0.0} dB out" : null);
+                        return new PluginCheck(r, detail);
+                    }
+                    catch { continue; } // still being written
+                }
+                int state = 0;
+                try { state = (int)task.State; } catch { }
+                // 3 = ready again: it ended without a result, so the plugin took the check down.
+                if (state == 3 && DateTime.Now - started > TimeSpan.FromSeconds(2))
+                {
+                    Thread.Sleep(500);
+                    if (!File.Exists(result)) return new PluginCheck("crash", null);
+                }
+            }
+            return new PluginCheck("timeout", null);
+        }
+        finally
+        {
+            try { task.Stop(0); } catch { }
+            try { folder.DeleteTask(name, 0); } catch { }
+            try { File.Delete(result); } catch { }
+        }
     }
 
     /// <summary>Restarts Windows Audio. False if it's still starting after 90 s (not an error: it gets there).</summary>

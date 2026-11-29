@@ -328,6 +328,7 @@ public partial class HeadphonesPage : UserControl
         ChangeLog.Write($"Headphones: added {entry.Name} to {(target is HeadphoneApp app ? app.Name : "headphones")}");
         AppPicker.Visibility = DevicePicker.Visibility = Visibility.Collapsed;
         Apply();
+        if (entry.Notice != null) ShowWarning(entry.Notice);
     }
 
     // ---------- Apps ----------
