@@ -2,8 +2,11 @@ name: Release
 
 # Push a tag like v0.3.1 to build the installer and publish a GitHub release.
 # WaveFix's auto-updater installs a release only if the installer matches its .sha256 file.
+# Pushes to main run the tests too: that also saves the Rust build cache, which release tags can
+# only reuse from main (GitHub keeps a tag's own cache to that tag).
 on:
   push:
+    branches: [main]
     tags: ['v*.*.*']
 
 permissions:
@@ -19,7 +22,17 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      # Compiled Rust (the engine with its built-in noise removal is most of the build time).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/wavefix-fx -> target
+            native/wavefix-engine -> target
+          # Only main saves (tags can't share their cache); tags restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Read version from tag
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $v = '${{ github.ref_name }}'.TrimStart('v')
@@ -39,6 +52,7 @@ jobs:
           cargo test --release --manifest-path native/wavefix-engine/Cargo.toml
 
       - name: Publish app (self-contained, single file)
+        if: startsWith(github.ref, 'refs/tags/')
         run: >
           dotnet publish src/WaveFix/WaveFix.csproj -c Release -r win-x64 --self-contained true -p:RequireEngine=true
           -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
@@ -46,17 +60,20 @@ jobs:
           -p:Version=${{ env.VERSION }} -o publish
 
       - name: Install Inno Setup
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
 
       - name: Build installer
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" /DPublishDir=..\publish installer\WaveFix.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
       - name: Checksum
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $exe = "installer/Output/WaveFix-Setup-$env:VERSION.exe"
@@ -65,6 +82,7 @@ jobs:
           "SHA256: $hash"
 
       - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: WaveFix ${{ env.VERSION }}
